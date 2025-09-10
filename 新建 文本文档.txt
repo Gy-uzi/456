@@ -1,0 +1,303 @@
+import os
+import numpy as np
+import nibabel as nib
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import train_test_split
+from skimage.metrics import structural_similarity as ssim
+from scipy.ndimage import rotate
+import matplotlib.pyplot as plt
+import cv2
+from tqdm import tqdm
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+import contextlib  # 添加缺失的导入
+
+
+# ==================== 1. 数据加载与增强 ====================
+class NIfTIDataset(Dataset):
+    def __init__(self, file_paths, slice_range=(30, 60), augment=True, augment_strength=0.5):
+        self.file_paths = file_paths
+        self.slice_range = slice_range
+        self.augment = augment
+        self.augment_strength = augment_strength
+
+    def __len__(self):
+        return len(self.file_paths)
+
+    def __getitem__(self, idx):
+        nii_img = nib.load(self.file_paths[idx])
+        img_data = nii_img.get_fdata()
+        img_data = (img_data - img_data.min()) / (img_data.max() - img_data.min())
+
+        slices = img_data[:, :, self.slice_range[0]:self.slice_range[1]]
+        lr_slices, hr_slices = [], []
+
+        for i in range(slices.shape[2]):
+            slice_img = slices[:, :, i]
+
+            if self.augment:
+                if np.random.rand() < self.augment_strength:
+                    slice_img = np.fliplr(slice_img)
+                if np.random.rand() < self.augment_strength:
+                    slice_img = np.flipud(slice_img)
+                if np.random.rand() < self.augment_strength:
+                    angle = np.random.uniform(-15, 15) * self.augment_strength
+                    slice_img = rotate(slice_img, angle, reshape=False)
+
+            lr_img = cv2.resize(slice_img, (32, 32), interpolation=cv2.INTER_AREA)
+            hr_img = cv2.resize(slice_img, (64, 64), interpolation=cv2.INTER_CUBIC)
+
+            lr_slices.append(lr_img)
+            hr_slices.append(hr_img)
+
+        lr_stack = torch.from_numpy(np.stack(lr_slices)).float().unsqueeze(1)
+        hr_stack = torch.from_numpy(np.stack(hr_slices)).float().unsqueeze(1)
+
+        return lr_stack, hr_stack
+
+
+# ==================== 2. 模型架构 ====================
+class ResidualBlock(nn.Module):
+    def __init__(self, channels):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+            nn.BatchNorm2d(channels)
+        )
+
+    def forward(self, x):
+        return x + self.conv(x)
+
+
+class SRResNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.initial = nn.Sequential(
+            nn.Conv2d(1, 64, kernel_size=9, padding=4),
+            nn.ReLU()
+        )
+
+        self.res_blocks = nn.Sequential(*[ResidualBlock(64) for _ in range(8)])
+
+        self.upscale = nn.Sequential(
+            nn.Conv2d(64, 256, kernel_size=3, padding=1),
+            nn.PixelShuffle(2),
+            nn.ReLU()
+        )
+
+        self.final = nn.Conv2d(64, 1, kernel_size=9, padding=4)
+
+    def forward(self, x):
+        x = self.initial(x)
+        residual = x
+        x = self.res_blocks(x)
+        x += residual
+        x = self.upscale(x)
+        return self.final(x)
+
+
+# ==================== 3. 训练流程 ====================
+def train_model(data_dir, output_dir, epochs=50):
+    os.makedirs(output_dir, exist_ok=True)
+
+    # 设备设置
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"PyTorch版本: {torch.__version__}")
+    print(f"使用设备: {device}")
+
+    # 数据加载
+    nii_files = [os.path.join(data_dir, f) for f in os.listdir(data_dir)
+                 if f.endswith(('.nii', '.nii.gz'))]
+    train_files, test_files = train_test_split(nii_files, test_size=0.1, random_state=42)
+    train_files, val_files = train_test_split(train_files, test_size=0.2, random_state=42)
+
+    train_set = NIfTIDataset(train_files, augment=True, augment_strength=0.5)
+    val_set = NIfTIDataset(val_files, augment=False)
+    test_set = NIfTIDataset(test_files, augment=False)
+
+    batch_size = 32 if torch.cuda.is_available() else 8
+    train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
+    val_loader = DataLoader(val_set, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_set, batch_size=1, shuffle=False)
+
+    # 模型初始化
+    model = SRResNet().to(device)
+    if torch.cuda.device_count() > 1:
+        model = nn.DataParallel(model)
+
+    # 优化器和损失函数
+    optimizer = optim.Adam(model.parameters(), lr=0.001)
+    criterion = nn.L1Loss()
+
+    # 学习率调度器
+    scheduler = ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3)
+
+    # 混合精度训练设置
+    scaler = torch.cuda.amp.GradScaler() if torch.cuda.is_available() else None
+    autocast = torch.cuda.amp.autocast if torch.cuda.is_available() else (
+        lambda enabled=False: contextlib.nullcontext())
+
+    # 训练记录
+    train_losses = []
+    val_losses = []
+    best_val_loss = float('inf')
+
+    for epoch in range(epochs):
+        model.train()
+        epoch_train_loss = 0
+
+        progress_bar = tqdm(train_loader, desc=f'Epoch {epoch + 1}/{epochs}')
+        for lr, hr in progress_bar:
+            lr = lr.view(-1, *lr.shape[2:]).to(device, non_blocking=True)
+            hr = hr.view(-1, *hr.shape[2:]).to(device, non_blocking=True)
+
+            optimizer.zero_grad()
+
+            # 混合精度训练
+            with autocast():
+                sr = model(lr)
+                loss = criterion(sr, hr)
+
+            if scaler:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+
+            epoch_train_loss += loss.item()
+            progress_bar.set_postfix({'loss': f'{loss.item():.4f}'})
+
+        # 验证
+        model.eval()
+        epoch_val_loss = 0
+        with torch.no_grad():
+            for lr, hr in val_loader:
+                lr = lr.view(-1, *lr.shape[2:]).to(device)
+                hr = hr.view(-1, *hr.shape[2:]).to(device)
+                epoch_val_loss += criterion(model(lr), hr).item()
+
+        # 记录损失
+        avg_train_loss = epoch_train_loss / len(train_loader)
+        avg_val_loss = epoch_val_loss / len(val_loader)
+        train_losses.append(avg_train_loss)
+        val_losses.append(avg_val_loss)
+
+        # 学习率调整
+        scheduler.step(avg_val_loss)
+
+        # 打印学习率
+        current_lr = optimizer.param_groups[0]['lr']
+        print(
+            f'Epoch {epoch + 1}/{epochs} | Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f} | LR: {current_lr:.6f}')
+
+        # 保存最佳模型
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
+            torch.save(model.state_dict(), os.path.join(output_dir, 'best_model.pth'))
+
+    # 保存最终模型和训练曲线
+    torch.save(model.state_dict(), os.path.join(output_dir, 'final_model.pth'))
+    plot_loss_curve(train_losses, val_losses, output_dir)
+
+    # 测试评估
+    evaluate_model(model, test_loader, device, output_dir)
+
+
+# ==================== 4. 可视化与评估 ====================
+def plot_loss_curve(train_losses, val_losses, save_dir):
+    plt.figure(figsize=(10, 5))
+    plt.plot(train_losses, label='Training Loss')
+    plt.plot(val_losses, label='Validation Loss')
+    plt.title('Training and Validation Loss')
+    plt.xlabel('Epoch')
+    plt.ylabel('L1 Loss')
+    plt.legend()
+    plt.grid()
+    plt.savefig(os.path.join(save_dir, 'loss_curve.png'), dpi=300, bbox_inches='tight')
+    plt.close()
+
+
+def evaluate_model(model, loader, device, save_dir):
+    model.eval()
+    ssim_scores, rmses = [], []
+
+    with torch.no_grad():
+        for i, (lr, hr) in enumerate(tqdm(loader, desc='Testing')):
+            lr = lr.view(-1, *lr.shape[2:]).to(device)
+            hr = hr.view(-1, *hr.shape[2:]).to(device)
+
+            sr = model(lr)
+
+            # 转换为numpy并取第一个切片
+            lr_img = lr[0, 0].cpu().numpy()
+            sr_img = sr[0, 0].cpu().numpy()
+            hr_img = hr[0, 0].cpu().numpy()
+
+            # 确保值在[0,1]范围内
+            lr_img = np.clip(lr_img, 0, 1)
+            sr_img = np.clip(sr_img, 0, 1)
+            hr_img = np.clip(hr_img, 0, 1)
+
+            # 计算指标
+            ssim_score = ssim(hr_img, sr_img, data_range=1.0, win_size=7)
+            rmse = np.sqrt(np.mean((hr_img - sr_img) ** 2))
+
+            ssim_scores.append(ssim_score)
+            rmses.append(rmse)
+
+            # 保存前3个样本的对比图
+            if i < 3:
+                plt.figure(figsize=(15, 5))
+
+                plt.subplot(1, 3, 1)
+                plt.imshow(lr_img, cmap='gray', vmin=0, vmax=1)
+                plt.title('Low Resolution')
+                plt.axis('off')
+
+                plt.subplot(1, 3, 2)
+                plt.imshow(sr_img, cmap='gray', vmin=0, vmax=1)
+                plt.title(f'Super Resolution\nSSIM: {ssim_score:.4f}\nRMSE: {rmse:.4f}')
+                plt.axis('off')
+
+                plt.subplot(1, 3, 3)
+                plt.imshow(hr_img, cmap='gray', vmin=0, vmax=1)
+                plt.title('High Resolution')
+                plt.axis('off')
+
+                plt.savefig(os.path.join(save_dir, f'comparison_{i}.png'),
+                            bbox_inches='tight', dpi=300)
+                plt.close()
+
+    # 打印评估结果
+    print("\n测试集评估结果:")
+    print(f"平均SSIM: {np.mean(ssim_scores):.4f} ± {np.std(ssim_scores):.4f}")
+    print(f"平均RMSE: {np.mean(rmses):.4f} ± {np.std(rmses):.4f}")
+
+    # 保存指标
+    with open(os.path.join(save_dir, 'metrics.txt'), 'w') as f:
+        f.write(f"SSIM_mean: {np.mean(ssim_scores):.4f}\n")
+        f.write(f"SSIM_std: {np.std(ssim_scores):.4f}\n")
+        f.write(f"RMSE_mean: {np.mean(rmses):.4f}\n")
+        f.write(f"RMSE_std: {np.std(rmses):.4f}\n")
+
+
+# ==================== 主程序 ====================
+if __name__ == '__main__':
+    # 配置路径
+    DATA_DIR = r"D:\IXI-T1"  # 替换为实际路径
+    OUTPUT_DIR = "./training_results"
+    EPOCHS = 20
+
+    # 检查CUDA
+    if not torch.cuda.is_available():
+        print("警告: 未检测到CUDA设备，将使用CPU运行")
+
+    # 运行训练
+    train_model(DATA_DIR, OUTPUT_DIR, EPOCHS)
